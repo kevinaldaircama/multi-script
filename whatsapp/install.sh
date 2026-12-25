@@ -1,66 +1,104 @@
 #!/usr/bin/env bash
-set -Eeuo pipefail
-BASE=/etc/kevintech/whatsapp
-SERVICE=kevintech-whatsapp.service
-C='\033[1;96m'; G='\033[1;92m'; Y='\033[1;93m'; R='\033[1;91m'; X='\033[0m'
-[[ $EUID -eq 0 ]] || { echo -e "${R}Ejecuta como root: sudo bash install.sh${X}"; exit 1; }
-mkdir -p "$BASE"
+set -euo pipefail
+BASE="/etc/kevintech"
 SRC="$(cd "$(dirname "$0")" && pwd)"
-if [[ "$SRC" != "$BASE" ]]; then cp -a "$SRC/." "$BASE/"; fi
-chmod 700 "$BASE"
-if ! command -v node >/dev/null 2>&1 || [[ $(node -p 'Number(process.versions.node.split(".")[0])') -lt 18 ]]; then
-  echo -e "${Y}Instalando Node.js 20...${X}"
+TD="$BASE/whatsapp"
+ADAPTER="kevintech-whatsapp-adapter.service"
+BOT="kevintech-whatsapp-bot.service"
+C="\033[1;96m"; G="\033[1;92m"; Y="\033[1;93m"; R="\033[1;91m"; X="\033[0m"
+[[ $EUID -eq 0 ]] || { echo -e "${R}Ejecuta como root.${X}"; exit 1; }
+mkdir -p "$TD"/{logs,backups,data}
+if [[ "$SRC" != "$TD" ]]; then
+  cp "$SRC/bot.py" "$SRC/index.mjs" "$SRC/package.json" "$TD/"
+fi
+chmod 700 "$TD/bot.py"
+if ! command -v node >/dev/null 2>&1 || [[ "$(node -p 'Number(process.versions.node.split(".")[0])')" -lt 20 ]]; then
+  echo -e "${Y}Instalando Node.js 22...${X}"
   apt-get update -y
   apt-get install -y ca-certificates curl
-  curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
+  install -d -m 0755 /etc/apt/keyrings
+  curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg
+  chmod a+r /etc/apt/keyrings/nodesource.gpg
+  echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" >/etc/apt/sources.list.d/nodesource.list
+  apt-get update -y
   apt-get install -y nodejs
 fi
-cd "$BASE"
+command -v python3 >/dev/null 2>&1 || apt-get install -y python3
+echo -e "${C}Instalando dependencias de WhatsApp...${X}"
+cd "$TD"
 npm install --omit=dev
-if [[ ! -f "$BASE/.env" ]]; then
+if [[ ! -f "$TD/.env" ]]; then
   echo
-  echo -e "${C}VINCULACIÓN DE WHATSAPP${X}"
-  read -rp 'Número WhatsApp con código de país (ej. 51987654321): ' NUMBER
-  NUMBER=$(printf '%s' "$NUMBER" | tr -cd '0-9')
-  [[ ${#NUMBER} -ge 8 && ${#NUMBER} -le 15 ]] || { echo -e "${R}Número inválido.${X}"; exit 1; }
-  read -rp 'Nombre del bot [KevinTech Multi-Script]: ' BOT_NAME
-  BOT_NAME=${BOT_NAME:-KevinTech Multi-Script}
-  cat > "$BASE/.env" <<EOT
-OWNER_WA_NUMBER="$NUMBER"
-BOT_NAME="$BOT_NAME"
-EOT
-  chmod 600 "$BASE/.env"
+  echo "Vinculación de WhatsApp"
+  read -r -p "Número de WhatsApp con código de país (ej. 519XXXXXXXX): " PHONE
+  PHONE="$(printf '%s' "$PHONE" | tr -cd '0-9')"
+  [[ "$PHONE" =~ ^[1-9][0-9]{7,14}$ ]] || { echo -e "${R}Número inválido.${X}"; exit 1; }
+  echo "Método de vinculación:"
+  echo "1) QR"
+  echo "2) Código de vinculación"
+  read -r -p "Selecciona [1/2]: " MODE
+  [[ "$MODE" == "2" ]] && PAIR="code" || PAIR="qr"
+  read -r -p "Número administrador (ENTER para usar el mismo): " ADMIN
+  ADMIN="$(printf '%s' "${ADMIN:-$PHONE}" | tr -cd '0-9')"
+  [[ "$ADMIN" =~ ^[1-9][0-9]{7,14}$ ]] || { echo -e "${R}Número administrador inválido.${X}"; exit 1; }
+  TOKEN="WA_$(openssl rand -hex 24)"
+  cat >"$TD/.env" <<EOF
+BOT_TOKEN="$TOKEN"
+ADMIN_ID="$ADMIN"
+WA_PHONE="$PHONE"
+WA_PAIRING_MODE="$PAIR"
+WA_LOCAL_TOKEN="$TOKEN"
+WA_ADAPTER_PORT="8765"
+EOF
+  chmod 600 "$TD/.env"
 fi
-if [[ ! -f "$BASE/auth_info_baileys/creds.json" ]]; then
-  NUMBER=$(sed -n 's/^OWNER_WA_NUMBER="\([0-9]*\)"/\1/p' "$BASE/.env")
-  echo
-  echo -e "${Y}Generando código de vinculación...${X}"
-  node "$BASE/link.js" "$NUMBER"
-fi
-if [[ ! -f "$BASE/auth_info_baileys/creds.json" ]]; then
-  echo -e "${R}No se confirmó la vinculación. Vuelve a ejecutar este instalador.${X}"
-  exit 1
-fi
-cat > "/etc/systemd/system/$SERVICE" <<EOT
+set -a; source "$TD/.env"; set +a
+cat >/etc/systemd/system/$ADAPTER <<EOF
 [Unit]
-Description=KevinTech WhatsApp Bot
+Description=KevinTech WhatsApp Web Adapter
 After=network-online.target
 Wants=network-online.target
-
 [Service]
 Type=simple
-WorkingDirectory=$BASE
-ExecStart=/usr/bin/node $BASE/bot.js
+WorkingDirectory=$TD
+EnvironmentFile=$TD/.env
+ExecStart=/usr/bin/node $TD/index.mjs
 Restart=always
 RestartSec=5
 User=root
-Environment=NODE_ENV=production
-
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=$TD
 [Install]
 WantedBy=multi-user.target
-EOT
+EOF
+cat >/etc/systemd/system/$BOT <<EOF
+[Unit]
+Description=KevinTech WhatsApp Bot Engine
+After=network-online.target $ADAPTER
+Wants=network-online.target
+[Service]
+Type=simple
+WorkingDirectory=$TD
+EnvironmentFile=$TD/.env
+ExecStart=/usr/bin/python3 $TD/bot.py
+Restart=always
+RestartSec=5
+User=root
+Environment=PYTHONUNBUFFERED=1
+[Install]
+WantedBy=multi-user.target
+EOF
+ln -sf "$TD/menu.sh" /usr/local/bin/whatsapp
 systemctl daemon-reload
-systemctl enable --now "$SERVICE"
-echo -e "${G}WhatsApp instalado. Servicio: $SERVICE${X}"
-echo 'Comprobar: systemctl status kevintech-whatsapp'
-echo 'Ver logs: journalctl -u kevintech-whatsapp -f'
+systemctl enable "$ADAPTER" "$BOT" >/dev/null
+systemctl restart "$ADAPTER"
+sleep 3
+systemctl restart "$BOT"
+echo
+echo -e "${G}WhatsApp instalado. La sesión se conserva en $TD/data/auth_info.${X}"
+echo "El QR/código aparecerá en los registros del adaptador:"
+echo "  journalctl -u $ADAPTER -f"
+echo "Estado:"
+systemctl --no-pager --full status "$ADAPTER" "$BOT" || true
